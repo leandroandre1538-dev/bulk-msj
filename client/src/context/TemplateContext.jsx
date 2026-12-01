@@ -39,7 +39,7 @@ export function TemplateProvider({ children }) {
     // Envía la lista en lotes para no superar el tiempo máximo de la función en Vercel.
     // Registra el envío en el historial: el servidor guarda el resultado de cada lote.
     // onProgress(enviados, total) se llama después de cada lote.
-    const sendMessagesByTemplate = async ({ template, recipientList, groupId }, onProgress) => {
+    const sendMessagesByTemplate = async ({ template, recipientList, groupId, headerMedia }, onProgress) => {
         let executionId = null;
         try {
             const created = await createExecutionRequest({
@@ -59,14 +59,18 @@ export function TemplateProvider({ children }) {
         for (let i = 0; i < recipientList.length; i += BATCH_SIZE) {
             const batch = recipientList.slice(i, i + BATCH_SIZE);
             try {
-                const response = await sendMessagesByTemplateRequest({ template, recipientList: batch, executionId });
+                const response = await sendMessagesByTemplateRequest({ template, recipientList: batch, executionId, headerMedia });
                 results.push(...response.data.results);
             } catch (error) {
                 console.error(error);
                 const description = apiErrorMessage(error, 'Error al enviar el lote');
-                const batchResults = batch.map((r) => ({ phone: r.number, state: 'warning', description }));
+                // Si el archivo del encabezado no sirve, fallará igual en todos los lotes: se detiene el envío.
+                const stopAll = error?.response?.data?.code === 'INVALID_HEADER_MEDIA';
+                const pending = stopAll ? recipientList.slice(i) : batch;
+                const batchResults = pending.map((r) => ({ phone: r.number, state: 'warning', description }));
                 results.push(...batchResults);
                 failedBatches.push(...batchResults);
+                if (stopAll) break;
             }
             onProgress?.(Math.min(i + BATCH_SIZE, recipientList.length), recipientList.length);
         }

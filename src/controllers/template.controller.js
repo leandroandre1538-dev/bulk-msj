@@ -2,11 +2,15 @@ import Credential from '../models/credential.model.js';
 import { appendExecutionResults } from './execution.controller.js';
 import {
     buildTemplatePayload,
+    checkMediaLink,
     fetchTemplates,
+    getHeaderMediaFormat,
     isValidPhone,
+    mediaProblem,
     normalizePhone,
     runWithConcurrency,
-    sendTemplateMessage
+    sendTemplateMessage,
+    uploadMedia
 } from '../libs/whatsapp.js';
 
 // Máximo de destinatarios por petición. El frontend envía la lista en lotes de este tamaño
@@ -36,8 +40,44 @@ export const getTemplates = async (req, res) => {
     }
 };
 
+// Sube el archivo del encabezado (imagen, video o documento) a WhatsApp y devuelve su id.
+// Vercel limita cada petición a ~4.5 MB; para archivos más grandes se usa un enlace público.
+export const uploadHeaderMedia = async (req, res) => {
+    const format = String(req.body?.format || '').toUpperCase();
+    if (!req.file) {
+        return res.status(400).json({ message: 'No se recibió ningún archivo' });
+    }
+    const problem = mediaProblem(format, req.file.mimetype, req.file.size);
+    if (problem) {
+        return res.status(400).json({ message: problem });
+    }
+
+    try {
+        const credential = await getUserCredential(req.user.id);
+        if (!credential) {
+            return res.status(400).json({ message: MISSING_CREDENTIAL });
+        }
+        const id = await uploadMedia(credential, req.file);
+        res.json({ id, filename: req.file.originalname, mimeType: req.file.mimetype, size: req.file.size });
+    } catch (error) {
+        console.error('Error al subir el archivo a WhatsApp:', error.message);
+        res.status(502).json({ message: `WhatsApp rechazó el archivo: ${error.message}` });
+    }
+};
+
+// Valida el archivo del encabezado que llega con el envío. Devuelve el error o null.
+const headerMediaProblem = async (template, headerMedia) => {
+    const format = getHeaderMediaFormat(template);
+    if (!format) return null;
+    if (headerMedia?.id) {
+        return /^\d+$/.test(String(headerMedia.id)) ? null : 'El id del archivo no es válido; vuelve a subirlo';
+    }
+    if (headerMedia?.link) return checkMediaLink(String(headerMedia.link), format);
+    return null; // buildTemplatePayload devuelve el error por cada destinatario
+};
+
 export const sendMessagesByTemplateAndListContacts = async (req, res) => {
-    const { template, recipientList, executionId } = req.body;
+    const { template, recipientList, executionId, headerMedia } = req.body;
 
     if (!template?.name || !Array.isArray(template.components)) {
         return res.status(400).json({ message: 'Plantilla inválida' });
@@ -55,13 +95,18 @@ export const sendMessagesByTemplateAndListContacts = async (req, res) => {
             return res.status(400).json({ message: MISSING_CREDENTIAL });
         }
 
+        const mediaError = await headerMediaProblem(template, headerMedia);
+        if (mediaError) {
+            return res.status(400).json({ message: mediaError, code: 'INVALID_HEADER_MEDIA' });
+        }
+
         const results = await runWithConcurrency(recipientList, CONCURRENCY, async (recipient) => {
             const phone = normalizePhone(recipient?.number);
             if (!isValidPhone(phone)) {
                 return { phone: String(recipient?.number ?? ''), state: 'warning', description: 'Número inválido (usa código de país, ej. 51987654321)' };
             }
             try {
-                const payload = buildTemplatePayload(template, recipient.variables, phone);
+                const payload = buildTemplatePayload(template, recipient.variables, phone, headerMedia);
                 await sendTemplateMessage(payload, credential);
                 return { phone, state: 'success', description: '' };
             } catch (error) {

@@ -61,3 +61,15 @@ El frontend y la API quedan en el mismo dominio (`/api/*`), así que no hace fal
 - Mientras la app de Meta esté en modo desarrollo, solo se puede enviar a números agregados como
   destinatarios de prueba.
 - El tamaño máximo del Excel es 4 MB.
+
+## Plantillas con imagen, video o documento
+
+El archivo del encabezado se elige en cada envío (paso 1 de "Nuevo envío"). No se usa el ejemplo que
+Meta guarda con la plantilla: es un enlace temporal solo para la revisión y, si se envía, Meta acepta el
+mensaje pero nunca lo entrega (error 131053).
+
+- **Subir archivo:** hasta 4 MB (límite de Vercel). Se sube a WhatsApp y se envía por su id.
+- **Pegar enlace:** para archivos más grandes. Debe ser una URL `https://` pública y directa al archivo
+  (Google Drive o Dropbox no sirven tal cual). Se comprueba antes de enviar.
+- Lo que acepta WhatsApp: imagen JPG/PNG hasta 5 MB; video MP4 (H.264 + audio AAC) hasta 16 MB;
+  documento hasta 100 MB.

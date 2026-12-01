@@ -7,10 +7,23 @@ import { useGroup } from '../context/GroupContext';
 import LoaderGeneral from '../components/LoaderGeneral';
 import SendSummaryModal from '../components/SendSummaryModal';
 import { Link } from 'react-router-dom';
-import { Alert, Icon, PageHeader } from '../components/ui';
+import { Alert, Icon, PageHeader, Spinner } from '../components/ui';
+import { uploadHeaderMediaRequest } from '../api/template';
 
 // Opción especial para usar el nombre del contacto como variable de la plantilla.
 const NAME_KEY = '__name__';
+
+// Encabezados con archivo: lo que acepta WhatsApp (debe coincidir con MEDIA_RULES del backend).
+// Vercel limita la subida a 4 MB; para archivos más grandes se pega un enlace público.
+const UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
+const MEDIA_INFO = {
+    IMAGE: { noun: 'imagen', article: 'una', the: 'la imagen', icon: 'image', accept: 'image/jpeg,image/png', types: ['image/jpeg', 'image/png'], maxMB: 5, hint: 'JPG o PNG, hasta 5 MB.', sample: 'imagen.jpg' },
+    VIDEO: { noun: 'video', article: 'un', the: 'el video', icon: 'movie', accept: 'video/mp4,video/3gpp', types: ['video/mp4', 'video/3gpp'], maxMB: 16, hint: 'MP4 (H.264 con audio AAC), hasta 16 MB.', sample: 'video.mp4' },
+    DOCUMENT: { noun: 'documento', article: 'un', the: 'el documento', icon: 'description', accept: '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt', types: null, maxMB: 100, hint: 'PDF u Office, hasta 100 MB.', sample: 'catalogo.pdf' }
+};
+const EMPTY_MEDIA = { mode: 'file', id: '', filename: '', size: 0, link: '', previewUrl: '', uploading: false, error: '' };
+const formatSize = (bytes) => bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+const isHttpsLink = (value) => /^https:\/\/\S+$/i.test(value.trim());
 
 function TemplatesPage() {
     const { user } = useAuth();
@@ -55,6 +68,12 @@ function TemplatesPage() {
     const [sending, setSending] = useState(false);
     const [progress, setProgress] = useState({ sent: 0, total: 0 });
     const [lastExecutionId, setLastExecutionId] = useState(null);
+    const [headerMedia, setHeaderMedia] = useState(EMPTY_MEDIA);
+
+    // Libera la vista previa local del archivo cuando se reemplaza
+    useEffect(() => () => {
+        if (headerMedia.previewUrl.startsWith('blob:')) URL.revokeObjectURL(headerMedia.previewUrl);
+    }, [headerMedia.previewUrl]);
 
     // Campos disponibles para las variables: el nombre + todas las columnas extra de los contactos del grupo.
     const variableKeys = useMemo(() => {
@@ -158,6 +177,7 @@ function TemplatesPage() {
         setSelectedHeaderKeys('');
         setSelectedBodyKeys('');
         setSelectedButtonKeys('');
+        setHeaderMedia(EMPTY_MEDIA);
 
         setIsSendButtonEnabled(false);
         setSelectedOption_NameTemplate('');
@@ -174,6 +194,7 @@ function TemplatesPage() {
         setSelectedHeaderKeys([]);
         setSelectedBodyKeys([]);
         setSelectedButtonKeys([]);
+        setHeaderMedia(EMPTY_MEDIA); // el archivo del encabezado era de la plantilla anterior
         setIsSendButtonEnabled(false); // Desactiva el botón de enviar mensaje al cambiar la plantilla
     };
 
@@ -237,7 +258,9 @@ function TemplatesPage() {
                         setHeaderExamples('No tiene ejemplos.');
                     }
                 } else {
-                    // Otros formatos
+                    // VIDEO o DOCUMENT: no tienen texto ni variables
+                    setHeaderContent(`No tiene texto, solo ${MEDIA_INFO[headerTemplate.format]?.noun || 'archivo'}.`);
+                    setHeaderExamples('El archivo se elige en el paso 1.');
                 }
                 // Evaluar si el contenido tiene variables dinámicas
                 const hasDynamicVariablesHeader = /{{\d+}}/.test(headerTemplate.text || '');
@@ -408,7 +431,13 @@ function TemplatesPage() {
         setSending(true);
         setProgress({ sent: 0, total: data.recipientList.length });
         try {
-            const response = await sendMessagesByTemplate({ ...data, groupId: destinationGroup }, (sent, total) => setProgress({ sent, total }));
+            const link = headerMedia.link.trim();
+            const media = !headerMediaFormat
+                ? undefined
+                : headerMedia.mode === 'file'
+                    ? { id: headerMedia.id, filename: headerMedia.filename }
+                    : { link, filename: decodeURIComponent(link.split('?')[0].split('/').pop() || '') || undefined };
+            const response = await sendMessagesByTemplate({ ...data, groupId: destinationGroup, headerMedia: media }, (sent, total) => setProgress({ sent, total }));
             setSendResults(response.results);
             setLastExecutionId(response.executionId);
         } catch (error) {
@@ -440,6 +469,7 @@ function TemplatesPage() {
         setSelectedHeaderKeys('');
         setSelectedBodyKeys('');
         setSelectedButtonKeys('');
+        setHeaderMedia(EMPTY_MEDIA);
         setNumbers([]);
 
         setIsSendButtonEnabled(false);
@@ -513,8 +543,42 @@ function TemplatesPage() {
           countAssigned(dynamicVariablesButtonSelect, selectedButtonKeys)
         : 0;
 
+    // Archivo del encabezado (imagen, video o documento) que pide la plantilla
+    const loadedHeaderFormat = loadedTemplate?.components?.find(c => c.type === 'HEADER')?.format;
+    const headerMediaFormat = MEDIA_INFO[loadedHeaderFormat] ? loadedHeaderFormat : null;
+    const mediaInfo = headerMediaFormat ? MEDIA_INFO[headerMediaFormat] : null;
+    const mediaReady = !headerMediaFormat || (headerMedia.mode === 'file' ? !!headerMedia.id : isHttpsLink(headerMedia.link));
+
+    const handleMediaFile = async (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file || !mediaInfo) return;
+        if (mediaInfo.types && !mediaInfo.types.includes(file.type)) {
+            setHeaderMedia({ ...EMPTY_MEDIA, error: `WhatsApp solo acepta ${mediaInfo.hint} Este archivo es ${file.type || 'de otro tipo'}.` });
+            return;
+        }
+        if (file.size > mediaInfo.maxMB * 1024 * 1024) {
+            setHeaderMedia({ ...EMPTY_MEDIA, error: `El archivo pesa ${formatSize(file.size)} y WhatsApp acepta hasta ${mediaInfo.maxMB} MB.` });
+            return;
+        }
+        if (file.size > UPLOAD_MAX_BYTES) {
+            setHeaderMedia({ ...EMPTY_MEDIA, mode: 'link', error: `El archivo pesa ${formatSize(file.size)} y desde aquí solo se pueden subir hasta 4 MB. Súbelo a un sitio público (tu web, un hosting o un bucket) y pega el enlace directo.` });
+            return;
+        }
+        const previewUrl = headerMediaFormat === 'DOCUMENT' ? '' : URL.createObjectURL(file);
+        setHeaderMedia({ ...EMPTY_MEDIA, filename: file.name, size: file.size, previewUrl, uploading: true });
+        try {
+            const res = await uploadHeaderMediaRequest(file, headerMediaFormat);
+            setHeaderMedia((m) => ({ ...m, id: res.data.id, uploading: false }));
+        } catch (error) {
+            setHeaderMedia((m) => ({ ...m, uploading: false, error: error?.response?.data?.message || 'No se pudo subir el archivo a WhatsApp.' }));
+        }
+    };
+
     const pendingStep = !templateLoaded
         ? 'Elige una plantilla'
+        : !mediaReady
+            ? (headerMedia.uploading ? `Esperando que termine de subir ${mediaInfo.the}` : `Sube o enlaza ${mediaInfo.the} del encabezado`)
         : !destinationGroup
             ? 'Elige el grupo de destino'
             : filteredContacts.length === 0
@@ -615,7 +679,7 @@ function TemplatesPage() {
                 <div className="flex flex-col gap-4 lg:col-span-3">
                     <section className="g-card">
                         <div className="mb-4 flex items-center gap-3">
-                            <StepBadge number={1} done={templateLoaded} />
+                            <StepBadge number={1} done={templateLoaded && mediaReady} />
                             <h2 className="g-section-title">Elige la plantilla</h2>
                             <span className="g-chip ml-auto">{templates.length} aprobada(s)</span>
                         </div>
@@ -633,6 +697,76 @@ function TemplatesPage() {
                             <p className="mt-3 text-sm text-muted">
                                 No hay plantillas aprobadas. Revisa tus credenciales en <Link to="/settings" className="text-accent underline">Configuración</Link> o crea una plantilla en WhatsApp Manager.
                             </p>
+                        )}
+
+                        {mediaInfo && (
+                            <div className="mt-5 rounded-2xl border border-line bg-bg p-4">
+                                <div className="mb-1 flex items-center gap-2">
+                                    <Icon name={mediaInfo.icon} size={20} className="text-accent" />
+                                    <h3 className="font-medium text-fg">Archivo del encabezado ({mediaInfo.noun})</h3>
+                                </div>
+                                <p className="mb-3 text-sm text-fg-2">
+                                    Esta plantilla lleva {mediaInfo.article} {mediaInfo.noun} arriba del texto. Elige cuál se enviará: {mediaInfo.hint}
+                                </p>
+
+                                <div className="mb-3 inline-flex rounded-full bg-surface-2 p-1 text-sm">
+                                    {[['file', 'Subir archivo', 'upload'], ['link', 'Pegar enlace', 'link']].map(([mode, label, icon]) => (
+                                        <button
+                                            key={mode}
+                                            type="button"
+                                            onClick={() => setHeaderMedia((m) => (m.mode === mode ? m : { ...EMPTY_MEDIA, mode, link: m.link }))}
+                                            className={`flex items-center gap-1 rounded-full px-4 py-1.5 ${headerMedia.mode === mode ? 'bg-active text-on-active' : 'text-fg-2'}`}
+                                        >
+                                            <Icon name={icon} size={18} /> {label}
+                                        </button>
+                                    ))}
+                                </div>
+
+                                {headerMedia.mode === 'file' && headerMedia.filename && !headerMedia.error && (
+                                    <div className="flex items-center gap-3 rounded-xl bg-surface p-3">
+                                        {headerMedia.uploading
+                                            ? <Spinner className="h-5 w-5" />
+                                            : <Icon name="check_circle" size={22} className="text-[var(--success)]" />}
+                                        <div className="min-w-0 flex-1">
+                                            <p className="truncate text-sm text-fg">{headerMedia.filename}</p>
+                                            <p className="text-xs text-muted">
+                                                {formatSize(headerMedia.size)} · {headerMedia.uploading ? 'Subiendo a WhatsApp…' : 'Listo para enviar'}
+                                            </p>
+                                        </div>
+                                        <label className={`g-btn-text cursor-pointer ${headerMedia.uploading ? 'pointer-events-none opacity-50' : ''}`}>
+                                            Cambiar
+                                            <input type="file" accept={mediaInfo.accept} className="hidden" onChange={handleMediaFile} />
+                                        </label>
+                                    </div>
+                                )}
+
+                                {headerMedia.mode === 'file' && (!headerMedia.filename || headerMedia.error) && (
+                                    <label className="flex cursor-pointer flex-col items-center gap-1 rounded-xl border-2 border-dashed border-line p-5 text-center hover:border-[var(--accent)]">
+                                        <Icon name="upload_file" size={28} className="text-accent" />
+                                        <span className="text-sm font-medium text-fg">Elegir {mediaInfo.noun}</span>
+                                        <span className="text-xs text-muted">Hasta 4 MB desde aquí. Si pesa más, usa la opción Pegar enlace.</span>
+                                        <input type="file" accept={mediaInfo.accept} className="hidden" onChange={handleMediaFile} />
+                                    </label>
+                                )}
+
+                                {headerMedia.mode === 'link' && (
+                                    <div>
+                                        <input
+                                            type="url"
+                                            className="g-input"
+                                            placeholder={`https://tusitio.com/${mediaInfo.sample}`}
+                                            value={headerMedia.link}
+                                            onChange={(e) => setHeaderMedia({ ...EMPTY_MEDIA, mode: 'link', link: e.target.value })}
+                                        />
+                                        <p className="mt-2 text-xs text-muted">
+                                            Debe ser un enlace público y directo al archivo: al abrirlo debe mostrarse o descargarse solo el {mediaInfo.noun}.
+                                            Los enlaces para compartir de Google Drive o Dropbox no sirven. Se comprueba antes de enviar.
+                                        </p>
+                                    </div>
+                                )}
+
+                                {headerMedia.error && <Alert type="error" className="mt-3">{headerMedia.error}</Alert>}
+                            </div>
                         )}
                     </section>
 
@@ -725,10 +859,22 @@ function TemplatesPage() {
                                         <p className="mb-1 font-semibold">{fillPreview(previewHeader.text, selectedHeaderKeys)}</p>
                                     )}
                                     {['IMAGE', 'VIDEO', 'DOCUMENT'].includes(previewHeader?.format) && (
-                                        <div className="mb-2 flex h-32 items-center justify-center overflow-hidden rounded-lg bg-[#d1d7db] text-[#54656f]">
-                                            {previewHeader.format === 'IMAGE' && previewHeader.example?.header_handle?.[0]
-                                                ? <img src={previewHeader.example.header_handle[0]} alt="" className="h-full w-full object-cover" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
-                                                : <Icon name={previewHeader.format === 'VIDEO' ? 'movie' : previewHeader.format === 'DOCUMENT' ? 'description' : 'image'} size={36} />}
+                                        <div className="mb-2 flex min-h-[8rem] items-center justify-center overflow-hidden rounded-lg bg-[#d1d7db] text-[#54656f]">
+                                            {(() => {
+                                                const info = MEDIA_INFO[previewHeader.format];
+                                                const src = headerMedia.mode === 'file' ? headerMedia.previewUrl : (isHttpsLink(headerMedia.link) ? headerMedia.link.trim() : '');
+                                                if (previewHeader.format === 'VIDEO' && src) return <video src={src} controls muted playsInline className="max-h-56 w-full bg-black" />;
+                                                if (previewHeader.format === 'IMAGE' && src) return <img src={src} alt="" className="max-h-56 w-full object-cover" />;
+                                                if (previewHeader.format === 'DOCUMENT' && (headerMedia.filename || src)) {
+                                                    return <span className="flex items-center gap-2 p-4 text-sm"><Icon name="description" size={28} />{headerMedia.filename || src.split('?')[0].split('/').pop()}</span>;
+                                                }
+                                                return (
+                                                    <span className="flex flex-col items-center gap-1 py-6 text-xs">
+                                                        <Icon name={info.icon} size={36} />
+                                                        Falta elegir {info.the}
+                                                    </span>
+                                                );
+                                            })()}
                                         </div>
                                     )}
                                     {previewBody && <p className="whitespace-pre-line">{fillPreview(previewBody.text, selectedBodyKeys)}</p>}
@@ -762,6 +908,15 @@ function TemplatesPage() {
                                 <span className="text-muted">Plantilla:</span>
                                 <span className="truncate text-fg">{loadedTemplate ? loadedTemplate.name : '—'}</span>
                             </li>
+                            {mediaInfo && (
+                                <li className="flex items-center gap-2">
+                                    <Icon name={mediaReady ? 'check_circle' : 'radio_button_unchecked'} size={20} className={mediaReady ? 'text-[var(--success)]' : 'text-muted'} />
+                                    <span className="text-muted capitalize">{mediaInfo.noun}:</span>
+                                    <span className="truncate text-fg">
+                                        {mediaReady ? (headerMedia.mode === 'file' ? headerMedia.filename : 'desde enlace') : '—'}
+                                    </span>
+                                </li>
+                            )}
                             <li className="flex items-center gap-2">
                                 <Icon name={destinationGroup ? 'check_circle' : 'radio_button_unchecked'} size={20} className={destinationGroup ? 'text-[var(--success)]' : 'text-muted'} />
                                 <span className="text-muted">Grupo:</span>

@@ -8,7 +8,7 @@ import XLSX from 'xlsx';
 
 process.env.MONGODB_URL = 'mongodb://simulado';
 
-const { buildTemplatePayload, normalizePhone, runWithConcurrency } = await import('../src/libs/whatsapp.js');
+const { buildTemplatePayload, mediaProblem, normalizePhone, runWithConcurrency } = await import('../src/libs/whatsapp.js');
 const { TOKEN_SECRET } = await import('../src/config.js');
 const { default: app } = await import('../src/app.js');
 const { default: Credential } = await import('../src/models/credential.model.js');
@@ -50,6 +50,11 @@ before(async () => {
 
     // Simula la Graph API de Meta: el número 51999999999 devuelve error
     globalThis.fetch = async (url, options = {}) => {
+        // Enlaces públicos de archivos simulados
+        if (String(url).startsWith('https://media.test/')) {
+            if (String(url).endsWith('/video.mp4')) return new Response(null, { headers: { 'content-type': 'video/mp4', 'content-length': '2000000' } });
+            return new Response('<html></html>', { headers: { 'content-type': 'text/html' } });
+        }
         if (!String(url).startsWith('https://graph.facebook.com/')) return realFetch(url, options);
         graphCalls.push({ url: String(url), options });
         if (String(url).includes('/message_templates')) {
@@ -76,6 +81,9 @@ before(async () => {
         }
         if (String(url).includes('/WABA1?fields=')) {
             return Response.json({ id: 'WABA1', name: 'Mi Negocio', account_review_status: 'APPROVED', currency: 'USD' });
+        }
+        if (String(url).endsWith('/PHONE1/media')) {
+            return Response.json({ id: '1234567890' });
         }
         const body = JSON.parse(options.body);
         if (body.to === '51999999999') {
@@ -117,10 +125,31 @@ test('plantilla sin variables no envía components', () => {
     assert.equal(payload.template.components, undefined);
 });
 
-test('header con imagen usa el archivo de ejemplo', () => {
-    const t = { name: 'img', components: [{ type: 'HEADER', format: 'IMAGE', example: { header_handle: ['https://img/1.jpg'] } }] };
-    const payload = buildTemplatePayload(t, {}, '1');
-    assert.deepEqual(payload.template.components[0].parameters, [{ type: 'image', image: { link: 'https://img/1.jpg' } }]);
+const videoTemplate = {
+    name: 'promo_video', language: 'es',
+    components: [
+        { type: 'HEADER', format: 'VIDEO', example: { header_handle: ['https://scontent.whatsapp.net/ejemplo-temporal.mp4'] } },
+        { type: 'BODY', text: 'Mira nuestro video' }
+    ]
+};
+
+test('header con archivo usa el archivo elegido, nunca el ejemplo de Meta', () => {
+    assert.throws(() => buildTemplatePayload(videoTemplate, {}, '1'), /video en el encabezado/);
+    const byId = buildTemplatePayload(videoTemplate, {}, '1', { id: '987' });
+    assert.deepEqual(byId.template.components[0].parameters, [{ type: 'video', video: { id: '987' } }]);
+    const byLink = buildTemplatePayload(videoTemplate, {}, '1', { link: 'https://media.test/video.mp4' });
+    assert.deepEqual(byLink.template.components[0].parameters, [{ type: 'video', video: { link: 'https://media.test/video.mp4' } }]);
+    const doc = { name: 'doc', components: [{ type: 'HEADER', format: 'DOCUMENT' }] };
+    const byDoc = buildTemplatePayload(doc, {}, '1', { id: '5', filename: 'catalogo.pdf' });
+    assert.deepEqual(byDoc.template.components[0].parameters, [{ type: 'document', document: { id: '5', filename: 'catalogo.pdf' } }]);
+});
+
+test('mediaProblem valida tipo y tamaño según WhatsApp', () => {
+    assert.equal(mediaProblem('VIDEO', 'video/mp4', 10 * 1024 * 1024), null);
+    assert.match(mediaProblem('VIDEO', 'video/quicktime', 1000), /video\/mp4/);
+    assert.match(mediaProblem('VIDEO', 'video/mp4', 20 * 1024 * 1024), /16 MB/);
+    assert.match(mediaProblem('IMAGE', 'text/html; charset=utf-8', 10), /página web/);
+    assert.equal(mediaProblem('DOCUMENT', 'application/pdf', 1000), null);
 });
 
 test('runWithConcurrency respeta el límite y el orden', async () => {
@@ -316,4 +345,56 @@ test('API: historial de envíos registra la ejecución y el resultado de cada lo
 test('API: historial con id inválido responde 404', async () => {
     const res = await realFetch(`${baseUrl}/api/executions/no-es-un-id`, { headers: { cookie } });
     assert.equal(res.status, 404);
+});
+
+test('API: subir el video del encabezado devuelve el id de WhatsApp', async () => {
+    graphCalls.length = 0;
+    const form = new FormData();
+    form.append('format', 'VIDEO');
+    form.append('file', new Blob([Buffer.alloc(1000)], { type: 'video/mp4' }), 'promo.mp4');
+    const res = await realFetch(`${baseUrl}/api/templates/media`, { method: 'POST', body: form, headers: { cookie } });
+    const data = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(data));
+    assert.equal(data.id, '1234567890');
+    assert.match(graphCalls[0].url, /\/PHONE1\/media$/);
+    assert.equal(graphCalls[0].options.body.get('messaging_product'), 'whatsapp');
+
+    const bad = new FormData();
+    bad.append('format', 'VIDEO');
+    bad.append('file', new Blob([Buffer.alloc(10)], { type: 'video/quicktime' }), 'promo.mov');
+    const resBad = await realFetch(`${baseUrl}/api/templates/media`, { method: 'POST', body: bad, headers: { cookie } });
+    assert.equal(resBad.status, 400);
+    assert.match((await resBad.json()).message, /video\/mp4/);
+});
+
+test('API: archivo de más de 4 MB da un mensaje claro', async () => {
+    const form = new FormData();
+    form.append('format', 'VIDEO');
+    form.append('file', new Blob([Buffer.alloc(4 * 1024 * 1024 + 10)], { type: 'video/mp4' }), 'grande.mp4');
+    const res = await realFetch(`${baseUrl}/api/templates/media`, { method: 'POST', body: form, headers: { cookie } });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).message, /4 MB/);
+});
+
+test('API: envío con video usa el archivo elegido y rechaza enlaces que no son el archivo', async () => {
+    const send = (headerMedia) => realFetch(`${baseUrl}/api/templates/sendMessages`, {
+        method: 'POST',
+        headers: { cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ template: videoTemplate, recipientList: [{ number: '51987654321', variables: {} }], headerMedia })
+    });
+
+    const resHtml = await send({ link: 'https://media.test/pagina' });
+    assert.equal(resHtml.status, 400);
+    assert.equal((await resHtml.json()).code, 'INVALID_HEADER_MEDIA');
+
+    graphCalls.length = 0;
+    const resLink = await send({ link: 'https://media.test/video.mp4' });
+    assert.equal((await resLink.json()).results[0].state, 'success');
+    const sent = JSON.parse(graphCalls.at(-1).options.body);
+    assert.deepEqual(sent.template.components[0].parameters, [{ type: 'video', video: { link: 'https://media.test/video.mp4' } }]);
+
+    const resMissing = await send(undefined);
+    const missing = (await resMissing.json()).results[0];
+    assert.equal(missing.state, 'warning');
+    assert.match(missing.description, /video en el encabezado/);
 });

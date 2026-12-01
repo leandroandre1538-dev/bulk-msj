@@ -26,13 +26,31 @@ const textParameters = (text, values = [], section) => {
     return parameters;
 };
 
+// Formatos de encabezado con archivo y lo que acepta WhatsApp para cada uno.
+// types: null = cualquier tipo de archivo (documentos).
+export const MEDIA_RULES = {
+    IMAGE: { label: 'una imagen', types: ['image/jpeg', 'image/png'], maxBytes: 5 * 1024 * 1024 },
+    VIDEO: { label: 'un video', types: ['video/mp4', 'video/3gpp'], maxBytes: 16 * 1024 * 1024 },
+    DOCUMENT: { label: 'un documento', types: null, maxBytes: 100 * 1024 * 1024 }
+};
+
+// Formato del encabezado con archivo de la plantilla (IMAGE, VIDEO, DOCUMENT) o null.
+export const getHeaderMediaFormat = (template) => {
+    const header = (template?.components || []).find((c) => String(c.type || '').toUpperCase() === 'HEADER');
+    const format = String(header?.format || '').toUpperCase();
+    return MEDIA_RULES[format] ? format : null;
+};
+
 /**
  * Construye el mensaje de plantilla para la Cloud API.
- * @param template  plantilla tal como la devuelve Meta (name, language, components)
- * @param variables { header: [], body: [], buttons: [] } valores de cada {{n}} en orden
- * @param to        número de destino ya normalizado
+ * @param template    plantilla tal como la devuelve Meta (name, language, components)
+ * @param variables   { header: [], body: [], buttons: [] } valores de cada {{n}} en orden
+ * @param to          número de destino ya normalizado
+ * @param headerMedia archivo del encabezado: { id } (subido a Meta) o { link } (URL pública), y filename opcional.
+ *                    No se usa el ejemplo de la plantilla (header_handle): es un enlace temporal que Meta
+ *                    solo usa para revisar la plantilla y, si se envía, el mensaje se acepta pero nunca llega.
  */
-export const buildTemplatePayload = (template, variables = {}, to) => {
+export const buildTemplatePayload = (template, variables = {}, to, headerMedia = null) => {
     const components = [];
 
     for (const component of template.components || []) {
@@ -40,11 +58,14 @@ export const buildTemplatePayload = (template, variables = {}, to) => {
 
         if (type === 'HEADER') {
             const format = String(component.format || 'TEXT').toUpperCase();
-            if (['IMAGE', 'VIDEO', 'DOCUMENT'].includes(format)) {
-                const link = component.example?.header_handle?.[0];
-                if (!link) throw new Error(`La plantilla no tiene un archivo de ejemplo para el header (${format})`);
+            if (MEDIA_RULES[format]) {
                 const mediaType = format.toLowerCase();
-                components.push({ type: 'header', parameters: [{ type: mediaType, [mediaType]: { link } }] });
+                const media = headerMedia?.id ? { id: String(headerMedia.id) } : headerMedia?.link ? { link: String(headerMedia.link) } : null;
+                if (!media) {
+                    throw new Error(`La plantilla lleva ${MEDIA_RULES[format].label} en el encabezado: súbelo o pega su enlace antes de enviar`);
+                }
+                if (format === 'DOCUMENT' && headerMedia.filename) media.filename = String(headerMedia.filename);
+                components.push({ type: 'header', parameters: [{ type: mediaType, [mediaType]: media }] });
             } else if (format === 'TEXT') {
                 const parameters = textParameters(component.text, variables.header, 'el header');
                 if (parameters.length) components.push({ type: 'header', parameters });
@@ -101,6 +122,67 @@ export const sendTemplateMessage = async (payload, { phoneId, tokenAccess }) => 
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(graphError(data, response.status));
     return data;
+};
+
+// Sube un archivo a WhatsApp y devuelve su id (Meta lo guarda 30 días).
+export const uploadMedia = async ({ phoneId, tokenAccess }, { buffer, mimetype, originalname }) => {
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', mimetype);
+    form.append('file', new Blob([buffer], { type: mimetype }), originalname || 'archivo');
+    const response = await fetch(`${GRAPH_URL}/${phoneId}/media`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenAccess}` },
+        body: form
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.id) throw new Error(graphError(data, response.status));
+    return data.id;
+};
+
+const formatMB = (bytes) => `${Math.round(bytes / (1024 * 1024))} MB`;
+
+// Revisa que un archivo cumpla lo que WhatsApp acepta para el encabezado. Devuelve el error o null.
+export const mediaProblem = (format, mimetype, size) => {
+    const rule = MEDIA_RULES[format];
+    if (!rule) return 'La plantilla no lleva un archivo en el encabezado';
+    const type = String(mimetype || '').split(';')[0].trim().toLowerCase();
+    if (type === 'text/html') {
+        return 'El enlace abre una página web, no el archivo. Usa un enlace directo al archivo (Google Drive o Dropbox no sirven tal cual)';
+    }
+    if (rule.types && !rule.types.includes(type)) {
+        return `WhatsApp solo acepta ${rule.types.join(' o ')} para ${rule.label} (el archivo es ${type || 'de tipo desconocido'})`;
+    }
+    if (size && size > rule.maxBytes) {
+        return `El archivo pesa ${formatMB(size)}; WhatsApp acepta hasta ${formatMB(rule.maxBytes)} para ${rule.label}`;
+    }
+    return null;
+};
+
+// Comprueba que un enlace público sea descargable y del tipo correcto antes de enviar.
+// Meta descarga el archivo después de aceptar el mensaje: si falla, el mensaje no llega y no hay error inmediato.
+export const checkMediaLink = async (link, format) => {
+    let url;
+    try {
+        url = new URL(link);
+    } catch {
+        return 'El enlace del archivo no es una URL válida';
+    }
+    if (url.protocol !== 'https:') return 'El enlace del archivo debe empezar con https://';
+
+    const request = (method, headers = {}) =>
+        fetch(url, { method, headers, redirect: 'follow', signal: AbortSignal.timeout(8000) });
+    try {
+        let response = await request('HEAD');
+        if (!response.ok) response = await request('GET', { Range: 'bytes=0-0' });
+        if (!response.ok) return `No se pudo descargar el archivo del enlace (HTTP ${response.status}). Debe ser público`;
+        const range = response.headers.get('content-range'); // "bytes 0-0/12345" si se pidió por rango
+        const size = Number(range?.split('/')[1]) || Number(response.headers.get('content-length')) || 0;
+        response.body?.cancel?.().catch(() => {});
+        return mediaProblem(format, response.headers.get('content-type'), size);
+    } catch (error) {
+        return `No se pudo abrir el enlace del archivo (${error.name === 'TimeoutError' ? 'tardó demasiado' : error.message})`;
+    }
 };
 
 // GET genérico a la Graph API. El error incluye el código de Meta (190 = token inválido o caducado).

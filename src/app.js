@@ -45,4 +45,17 @@ app.use('/api', contactRoutes);
 app.use('/api', groupRoutes);
 app.use('/api', executionRoutes);
 
+// Errores al recibir archivos (por ejemplo, más de 4 MB) con un mensaje claro en vez de un 500.
+// eslint-disable-next-line no-unused-vars
+app.use((error, req, res, next) => {
+    if (error?.name === 'MulterError') {
+        const message = error.code === 'LIMIT_FILE_SIZE'
+            ? 'El archivo supera 4 MB. Para archivos más grandes pega un enlace público al archivo.'
+            : `Error al recibir el archivo: ${error.message}`;
+        return res.status(400).json({ message });
+    }
+    console.error(error);
+    res.status(500).json({ message: 'Error interno del servidor' });
+});
+
 export default app;
